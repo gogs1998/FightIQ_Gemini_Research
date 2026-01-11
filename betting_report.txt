@@ -1,0 +1,11 @@
+
+    === BETTING PERFORMANCE REPORT ===
+    Strategy: Quarter-Kelly (Fractional)
+    Total Bets: 5828
+    Total Units Profit: -124.91u
+    ROI (Yield): -2.14%
+    Win Rate: 39.36%
+    Sharpe Ratio (Per Bet): -1.20
+    
+    Max Drawdown: (See Plot)
+    

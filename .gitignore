@@ -1,0 +1,9 @@
+.gemini/
+__pycache__/
+*.pyc
+.vscode/
+.idea/
+data/*.csv
+!data/UFC_full_data.csv
+FightIQ_Production/data/*.csv
+!FightIQ_Production/data/UFC_full_data.csv

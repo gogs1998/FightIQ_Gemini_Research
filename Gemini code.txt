@@ -1,0 +1,315 @@
+import pandas as pd
+import numpy as np
+from catboost import CatBoostClassifier, Pool
+from sklearn.metrics import brier_score_loss, log_loss
+from datetime import timedelta
+
+# ==========================================
+# 1. Configuration & Constants
+# ==========================================
+ELO_K_FACTOR = 32  # K-factor for Elo updates. High K = faster adaptation.
+ELO_INIT = 1500    # Starting Elo rating
+EMA_ALPHA = 0.3    # Decay factor for Exponential Moving Averages (0.3 ~ last 3 fights)
+KELLY_FRACTION = 0.25 # Quarter-Kelly for safety against variance
+
+# ==========================================
+# 2. Data Cleaning & Integrity
+# ==========================================
+
+def clean_data(df: pd.DataFrame) -> pd.DataFrame:
+    """
+    Performs initial data cleaning, ensuring Point-in-Time integrity.
+    Assumes raw dataframe has: 'fighter', 'opponent', 'date', 'result', 'method', etc.
+    """
+    print("--- Starting Data Cleaning ---")
+    
+    # 1. Date Parsing
+    df['date'] = pd.to_datetime(df['date'])
+    # Critical: Sort strictly by date to prevent future leakage
+    df = df.sort_values(by='date').reset_index(drop=True)
+    
+    # 2. Handling 'No Contest' (NC)
+    # We keep NC rows for feature engineering (wear & tear) but mark them 
+    # as invalid targets. We cannot train the model to predict 'NC'.
+    df['is_valid_target'] = df['result'].apply(lambda x: 0 if x == 'NC' or x == 'Draw' else 1)
+    
+    # 3. Entity Resolution
+    # Uses URL IDs if available, as names are unreliable (e.g., "Jacare Souza" vs "Ronaldo Souza")
+    if 'fighter_url' in df.columns:
+        df['fighter_id'] = df['fighter_url'].apply(lambda x: x.split('/')[-1] if pd.notnull(x) else np.nan)
+    else:
+        # Fallback to name if URL missing (less accurate)
+        df['fighter_id'] = df['fighter_name']
+
+    # 4. Target Variable Encoding
+    # Win = 1, Loss = 0.
+    # Note: Draws/NCs are excluded from the target training set later.
+    df['target_win'] = df['result'].apply(lambda x: 1 if x == 'Win' else 0)
+    
+    return df
+
+# ==========================================
+# 3. Feature Engineering: The Physics of Violence
+# ==========================================
+
+class FeatureEngineer:
+    def __init__(self):
+        # Dictionary to hold the CURRENT state of every fighter.
+        # This acts as our "Feature Store" at time t.
+        self.fighter_stats = {} 
+        
+    def _get_initial_stats(self):
+        return {
+            'striking_elo': ELO_INIT,
+            'grappling_elo': ELO_INIT,
+            'last_fight_date': None,
+            'total_fights': 0,
+            # Add other rolling averages here (e.g., strikes_landed_ema)
+        }
+
+    def _update_elo(self, f_curr, opp_curr, row):
+        """
+        Updates Split-Elo ratings based on specific match performance using 
+        the formula defined in the report (Section 3.1).
+        """
+        # --- Striking Elo Update ---
+        # Calculate 'Actual Score' (S) based on stats
+        # Sig Strike Differential + Knockdown weighted bonus
+        str_diff = (row.get('f_str_landed', 0) - row.get('o_str_landed', 0))
+        kd_diff = (row.get('f_kd', 0) - row.get('o_kd', 0)) * 10 # KDs worth ~10 strikes
+        
+        # Sigmoid function to squash diff into 0-1 range. 
+        # A close fight yields ~0.5. A domination yields ~1.0.
+        s_striking = 1 / (1 + np.exp(-(str_diff + kd_diff) / 10.0))
+        
+        # Expected Score based on current ratings
+        e_striking = 1 / (1 + 10 ** ((opp_curr['striking_elo'] - f_curr['striking_elo']) / 400))
+        
+        # New Rating
+        new_str_elo = f_curr['striking_elo'] + ELO_K_FACTOR * (s_striking - e_striking)
+        
+        # --- Grappling Elo Update (Simplified) ---
+        # Based on control time ratio
+        total_ctrl = row.get('f_ctrl_sec', 0) + row.get('o_ctrl_sec', 0) + 1
+        ctrl_ratio = row.get('f_ctrl_sec', 0) / total_ctrl
+        
+        s_grappling = ctrl_ratio 
+        e_grappling = 1 / (1 + 10 ** ((opp_curr['grappling_elo'] - f_curr['grappling_elo']) / 400))
+        new_grap_elo = f_curr['grappling_elo'] + ELO_K_FACTOR * (s_grappling - e_grappling)
+        
+        return new_str_elo, new_grap_elo
+
+    def process_history(self, df: pd.DataFrame) -> pd.DataFrame:
+        """
+        Iterates through the dataframe chronologically to generate Point-in-Time features.
+        CRITICAL: Does not peek ahead. Features for row `i` are generated using only data from `0` to `i-1`.
+        """
+        print("--- Engineering Features (Point-in-Time) ---")
+        features_list = []
+        
+        # We must process fight by fight to avoid leakage
+        for idx, row in df.iterrows():
+            f_id = row['fighter_id']
+            # Assuming you have opponent_id mapped similarly
+            o_id = row.get('opponent_id', 'unknown_opp') 
+            
+            # 1. Retrieve current stats (State at T-1)
+            f_stats = self.fighter_stats.get(f_id, self._get_initial_stats())
+            o_stats = self.fighter_stats.get(o_id, self._get_initial_stats())
+            
+            # 2. Calculate Pre-Fight Features (The Input X)
+            # Days since last fight (Ring Rust Logic)
+            days_since = 365 # Default for debut (average layoff)
+            if f_stats['last_fight_date']:
+                days_since = (row['date'] - f_stats['last_fight_date']).days
+            
+            feat = {
+                'index': idx,
+                'f_striking_elo': f_stats['striking_elo'],
+                'f_grappling_elo': f_stats['grappling_elo'],
+                'o_striking_elo': o_stats['striking_elo'],
+                'o_grappling_elo': o_stats['grappling_elo'],
+                'f_days_since_last': days_since,
+                'f_log_total_fights': np.log1p(f_stats['total_fights']),
+                
+                # Differentials are powerful features
+                'elo_diff_str': f_stats['striking_elo'] - o_stats['striking_elo'],
+                'elo_diff_grap': f_stats['grappling_elo'] - o_stats['grappling_elo'],
+            }
+            features_list.append(feat)
+            
+            # 3. Post-Fight Updates (Updating State for T+1)
+            # This happens AFTER extracting features for the current row
+            new_f_str_elo, new_f_grap_elo = self._update_elo(f_stats, o_stats, row)
+            
+            # Update State Dictionary
+            self.fighter_stats[f_id] = {
+                'striking_elo': new_f_str_elo,
+                'grappling_elo': new_f_grap_elo,
+                'last_fight_date': row['date'],
+                'total_fights': f_stats['total_fights'] + 1,
+            }
+            # Note: In a full implementation, you update the opponent's stats here too.
+            
+        # Merge features back to original dataframe
+        return pd.merge(df, pd.DataFrame(features_list), left_index=True, right_on='index').drop(columns=['index'])
+
+# ==========================================
+# 4. Model Architecture: CatBoost Strategy
+# ==========================================
+
+def train_walk_forward(df: pd.DataFrame):
+    """
+    Implements Walk-Forward Validation (Expanding Window).
+    Train on past, Predict on 'next' block.
+    """
+    print("--- Starting Walk-Forward Validation ---")
+    
+    # Sort chronologically
+    df = df.sort_values('date')
+    
+    # Define validation start (e.g., start validating after 5 years of data)
+    start_date = df['date'].min() + timedelta(days=365*5)
+    end_date = df['date'].max()
+    
+    validation_predictions = []
+    
+    current_date = start_date
+    while current_date < end_date:
+        next_date = current_date + timedelta(days=90) # Validate on 3-month blocks
+        
+        # Split Data (Strict Temporal Split)
+        # Train: Everything before current_date
+        # Test: The specific window [current_date, next_date)
+        train_mask = (df['date'] < current_date) & (df['is_valid_target'] == 1)
+        test_mask = (df['date'] >= current_date) & (df['date'] < next_date) & (df['is_valid_target'] == 1)
+        
+        # Define Features (X) and Target (y)
+        features = ['f_striking_elo', 'f_grappling_elo', 'elo_diff_str', 'f_days_since_last', 'f_log_total_fights']
+        
+        X_train = df[train_mask][features]
+        y_train = df[train_mask]['target_win']
+        
+        X_test = df[test_mask][features]
+        # y_test is not needed for prediction, only for evaluation later
+        
+        if len(X_test) == 0:
+            current_date = next_date
+            continue
+            
+        # CatBoost Model Configuration
+        # Optimized for small tabular data
+        model = CatBoostClassifier(
+            iterations=1000,
+            depth=6,
+            learning_rate=0.03,
+            loss_function='Logloss',
+            eval_metric='Logloss',
+            verbose=False,
+            allow_writing_files=False
+        )
+        
+        model.fit(X_train, y_train)
+        
+        # Predict Probabilities
+        preds = model.predict_proba(X_test)[:, 1]
+        
+        # Store results for this window
+        result_chunk = df[test_mask].copy()
+        result_chunk['pred_prob'] = preds
+        validation_predictions.append(result_chunk)
+        
+        print(f"Validated window: {current_date.date()} to {next_date.date()} | Size: {len(X_test)}")
+        
+        current_date = next_date
+
+    if not validation_predictions:
+        return pd.DataFrame()
+        
+    return pd.concat(validation_predictions)
+
+# ==========================================
+# 5. Betting Execution: Kelly Criterion
+# ==========================================
+
+def calculate_kelly_bet(row, bankroll=10000):
+    """
+    Calculates Quarter-Kelly bet size.
+    Requires 'pred_prob' and 'market_odds' (decimal).
+    """
+    if 'market_odds' not in row or pd.isnull(row['market_odds']):
+        return 0
+        
+    prob_win = row['pred_prob']
+    odds = row['market_odds']
+    
+    if odds <= 1: return 0 # Invalid odds
+    
+    b = odds - 1 # Net odds (Decimal - 1)
+    q = 1 - prob_win
+    
+    # Full Kelly Formula: f* = (bp - q) / b
+    f_star = (b * prob_win - q) / b
+    
+    # Quarter Kelly for Risk Management
+    f_frac = f_star * KELLY_FRACTION
+    
+    # Only bet if edge is positive
+    if f_frac > 0:
+        bet_amount = bankroll * f_frac
+        return bet_amount
+    return 0
+
+# ==========================================
+# 6. Main Execution Skeleton
+# ==========================================
+
+if __name__ == "__main__":
+    # 1. Load your scraped data here
+    # df = pd.read_csv('your_ufc_data.csv')
+    
+    # --- DEMO DATA GENERATION (Delete this block when using real data) ---
+    print("Generating demo data...")
+    data = {
+        'date': pd.date_range(start='2015-01-01', periods=20, freq='3M'),
+        'fighter_url': [f'u/{i%5}' for i in range(20)],
+        'opponent_id': [f'o/{i%5}' for i in range(20)],
+        'result': ['Win', 'Loss', 'Win', 'NC', 'Win'] * 4,
+        'f_str_landed': np.random.randint(10, 100, 20),
+        'o_str_landed': np.random.randint(10, 100, 20),
+        'f_kd': np.random.randint(0, 2, 20),
+        'o_kd': np.random.randint(0, 2, 20),
+        'f_ctrl_sec': np.random.randint(0, 300, 20),
+        'o_ctrl_sec': np.random.randint(0, 300, 20),
+        'market_odds': np.random.uniform(1.5, 3.0, 20)
+    }
+    df = pd.DataFrame(data)
+    # ------------------------------------------------------------------
+
+    # 2. Run Cleaning Pipeline
+    df_clean = clean_data(df)
+    
+    # 3. Run Feature Engineering
+    engineer = FeatureEngineer()
+    df_features = engineer.process_history(df_clean)
+    
+    # 4. Train Model (Walk-Forward)
+    # Note: This might fail on the tiny demo data due to insufficient splits, 
+    # but works on real datasets.
+    try:
+        results = train_walk_forward(df_features)
+        
+        if not results.empty:
+            # 5. Calculate Betting Strategy
+            results['bet_size'] = results.apply(calculate_kelly_bet, axis=1)
+            
+            print("\n--- Final Output Sample ---")
+            print(results[['date', 'fighter_id', 'pred_prob', 'market_odds', 'bet_size']].tail())
+            
+            # Calculate ROI (Simple simulation)
+            results['profit'] = np.where(results['target_win'] == 1, 
+                                         results['bet_size'] * (results['market_odds'] - 1), 
+                                         -results['bet_size'])
+            print(f"Total Profit/Loss: ${results['profit'].sum():.2f}")
+    except Exception as e:
+        print(f"Modeling skipped in demo (likely not enough data): {e}")

@@ -1,0 +1,15 @@
+     event_date             f_1_name  f_1_ranking        f_2_name  f_2_ranking  f_1_odds  f_2_odds
+6013 2013-04-06       Marcus Brimage          NaN  Conor McGregor          NaN  2.400000  1.666667
+5890 2013-08-17       Conor McGregor          NaN    Max Holloway          NaN  1.408163  3.250000
+5449 2014-07-19       Conor McGregor         13.0   Diego Brandao          NaN  1.144928  6.600000
+5357 2014-09-27       Dustin Poirier          5.0  Conor McGregor          9.0  3.400000  1.384615
+5211 2015-01-18       Conor McGregor          5.0    Dennis Siver         10.0  1.102564  8.750000
+4991 2015-07-11          Chad Mendes          2.0  Conor McGregor          3.0  2.650000  1.526316
+4783 2015-12-12            Jose Aldo          NaN  Conor McGregor          1.0  1.869565  1.952381
+4687 2016-03-05       Conor McGregor          NaN       Nate Diaz          NaN  1.235294  4.400000
+4491 2016-08-20            Nate Diaz          NaN  Conor McGregor          NaN  2.150000  1.740741
+4382 2016-11-12        Eddie Alvarez          0.0  Conor McGregor          NaN  2.400000  1.625000
+3499 2018-10-06  Khabib Nurmagomedov          0.0  Conor McGregor          1.0  1.526316  2.650000
+2854 2020-01-18       Conor McGregor          NaN  Donald Cerrone          NaN  1.327869  3.750000
+2388 2021-01-23       Dustin Poirier          2.0  Conor McGregor          4.0  3.500000  1.327869
+2164 2021-07-10       Dustin Poirier          1.0  Conor McGregor          5.0  1.775194  2.000000
